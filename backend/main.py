@@ -11,6 +11,7 @@ logging.basicConfig(
 )
 
 from backend.routers.query import router as query_router
+from backend.routers.sim_usage import router as sim_usage_router
 
 app = FastAPI(title="IoT Device Query Backend", version="1.0.0")
 
@@ -23,6 +24,7 @@ app.add_middleware(
 )
 
 app.include_router(query_router)
+app.include_router(sim_usage_router)
 
 
 @app.get("/health")

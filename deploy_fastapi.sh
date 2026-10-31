@@ -22,9 +22,17 @@ FILES=(
   "config.py"
   "hongdian_client.py"
   "jc_module_client.py"
+  "hologram_reporting.py"
+  "backend/main.py"
+  "backend/routers/sim_usage.py"
   "backend/routers/query.py"
   "backend/models/schemas.py"
 )
+
+# A report-only release must not upload unrelated provider/query changes.
+if [[ "${SIM_REPORTS_ONLY:-0}" == "1" ]]; then
+  FILES=("hologram_reporting.py" "backend/main.py" "backend/routers/sim_usage.py")
+fi
 
 for file in "${FILES[@]}"; do
   [[ -f "$file" ]] || { echo "Missing deployment file: $file" >&2; exit 1; }
@@ -58,10 +66,21 @@ for file in "${FILES[@]}"; do
 done
 
 echo "Creating remote backup: $backup"
-ssh "$SSH_TARGET" "cd '$REMOTE_DIR' && tar czf '$backup' backend config.py router_code.py hongdian_client.py jc_module_client.py"
+ssh "$SSH_TARGET" "cd '$REMOTE_DIR' && tar czf '$backup' backend config.py router_code.py hongdian_client.py jc_module_client.py \$(test ! -f hologram_reporting.py || echo hologram_reporting.py)"
 
-echo "Installing files..."
-ssh "$SSH_TARGET" "install -m 0644 '$staging/config.py' '$REMOTE_DIR/config.py' && install -m 0644 '$staging/hongdian_client.py' '$REMOTE_DIR/hongdian_client.py' && install -m 0644 '$staging/jc_module_client.py' '$REMOTE_DIR/jc_module_client.py' && install -m 0644 '$staging/backend/routers/query.py' '$REMOTE_DIR/backend/routers/query.py' && install -m 0644 '$staging/backend/models/schemas.py' '$REMOTE_DIR/backend/models/schemas.py' && cd '$REMOTE_DIR' && python3 -m compileall -q backend config.py hongdian_client.py jc_module_client.py"
+rollback() {
+  echo "Restoring backend backup after deployment failure: $backup" >&2
+  ssh "$SSH_TARGET" "tar -xzf '$backup' -C '$REMOTE_DIR' && systemctl restart iot-backend.service" || true
+}
+trap rollback ERR
+
+echo "Validating staged files and installing selected release..."
+for file in "${FILES[@]}"; do
+  ssh "$SSH_TARGET" "python3 -m py_compile '$staging/$file'"
+done
+for file in "${FILES[@]}"; do
+  ssh "$SSH_TARGET" "install -m 0644 '$staging/$file' '$REMOTE_DIR/$file'"
+done
 
 echo "Restarting FastAPI via systemd..."
 ssh "$SSH_TARGET" "systemctl restart iot-backend.service && systemctl is-active --quiet iot-backend.service"
@@ -76,5 +95,6 @@ for attempt in $(seq 1 20); do
   sleep 2
 done
 
-echo "Health check failed. Inspect $REMOTE_DIR/uvicorn.log and restore $backup if needed." >&2
+echo "Health check failed; rolling back the backend." >&2
+rollback
 exit 1
