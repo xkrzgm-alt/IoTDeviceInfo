@@ -17,6 +17,12 @@ Run the commands below from the workspace root (`ClaudeCode_Prj/`).
 
 Run `sops edit IoTdeviceInfo/ops/credentials/secrets.sops.json` to change a value **once** in the owner group (`common` is shared by both services). Validate and synchronize as above. Roll back by restoring the encrypted previous inventory and re-running sync, or restore the root-only `/etc/vendera/backups` snapshot and restart affected systemd services. Never rotate the common Device Info account in just one project dotenv. Use a maintenance window for upstream credential rotations; health checks do not validate external providers.
 
+### Boss put-in credentials (HWProgM)
+
+Optional keys `BOSS_PUTIN_USERNAME`, `BOSS_PUTIN_PASSWORD`, `BOSS_PUTIN_WRITES_ENABLED`, `BOSS_PUTIN_SERVICE_TOKEN`, and `BOSS_PUTIN_DB_PATH` belong only to `hwprogm`. Username/password must be paired. Keep writes `false` until authorized contract validation and a separately approved device test. The optional integration token must be distinct from `BACKEND_SERVICE_TOKEN` and at least 32 characters. Enter values only with `sops edit`, never chat, argv or plaintext transfer. Do not reconstruct the existing encrypted inventory from old dotenv files.
+
+When `/etc/systemd/system/hwprogm-putin.service` exists, sync also manages its credential drop-in and restart/rollback; it does not create/start this optional service before code deployment. **Confirm the deployment queue is idle before sync/restarts**: interrupted writes remain locked for manual verification. Browser login still requires manually entering the CAPTCHA; this is not a permanent unattended provider session. Step-by-step operator guide: `HWProgM/dashboard/DEVICE_PUTIN.md` (from workspace root).
+
 ### Local development
 
 Python configurations load workspace `.env.vendera` then project `.env` only for keys not already in the process environment. Put shared Device Info and SmartCabinet credentials in `.env.vendera`; keep dashboard login/WPS in `HWProgM/dashboard/.env` and InHand/Hologram/Hongdian in `IoTdeviceInfo/.env`. Move stale duplicates manually after local testing. Azure AD credentials are intentionally out of scope. `IoTdeviceInfo/.env.deploy` is a legacy Docker-only file; do not update it for the current host-based service. Never copy local dotenv files in code deployment.

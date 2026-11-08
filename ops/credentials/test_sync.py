@@ -21,6 +21,31 @@ class CredentialTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'not SOPS-encrypted'):
                 load_inventory(path)
 
+    def test_boss_putin_pair_write_flag_and_dedicated_token(self):
+        from sync_aliyun import HERE
+        schema = json.loads((HERE / 'schema.json').read_text())
+        groups = {group: {key: 'example' for key in fields['required']} for group, fields in schema.items()}
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'secrets.sops.json'
+            path.write_text(json.dumps({'sops': {}}))
+            with patch('sync_aliyun.subprocess.run') as decrypt:
+                boss = groups['hwprogm']
+                boss['BOSS_PUTIN_USERNAME'] = 'example'
+                decrypt.return_value.stdout = json.dumps(groups).encode()
+                with self.assertRaisesRegex(ValueError, 'configured together'):
+                    load_inventory(path)
+                boss['BOSS_PUTIN_PASSWORD'] = 'example'
+                boss['BOSS_PUTIN_WRITES_ENABLED'] = 'false'
+                decrypt.return_value.stdout = json.dumps(groups).encode()
+                self.assertEqual(groups, load_inventory(path))
+                boss['BOSS_PUTIN_SERVICE_TOKEN'] = 'short'
+                decrypt.return_value.stdout = json.dumps(groups).encode()
+                with self.assertRaisesRegex(ValueError, 'separate token'):
+                    load_inventory(path)
+                boss['BOSS_PUTIN_SERVICE_TOKEN'] = 'a' * 40
+                decrypt.return_value.stdout = json.dumps(groups).encode()
+                self.assertEqual(groups, load_inventory(path))
+
     def test_missing_required_and_duplicate_keys_rejected(self):
         from sync_aliyun import HERE
         schema = json.loads((HERE / 'schema.json').read_text())

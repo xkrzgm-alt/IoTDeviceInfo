@@ -37,6 +37,16 @@ def load_inventory(path):
                 raise ValueError('Invalid or empty value for ' + key)
     if inventory['hwprogm']['DASHBOARD_USERNAME'] == 'admin' and inventory['hwprogm']['DASHBOARD_PASSWORD'] == 'admin':
         raise ValueError('Insecure dashboard login')
+    boss = inventory['hwprogm']
+    if bool(boss.get('BOSS_PUTIN_USERNAME')) != bool(boss.get('BOSS_PUTIN_PASSWORD')):
+        raise ValueError('Boss put-in username/password must be configured together')
+    if boss.get('BOSS_PUTIN_WRITES_ENABLED', 'false') not in ('true', 'false'):
+        raise ValueError('BOSS_PUTIN_WRITES_ENABLED must be true or false')
+    if boss.get('BOSS_PUTIN_WRITES_ENABLED') == 'true' and not boss.get('BOSS_PUTIN_USERNAME'):
+        raise ValueError('Boss put-in writes require configured credentials')
+    integration = boss.get('BOSS_PUTIN_SERVICE_TOKEN', '')
+    if integration and (len(integration) < 32 or integration == inventory['common']['BACKEND_SERVICE_TOKEN']):
+        raise ValueError('Boss put-in integration requires a separate token of at least 32 characters')
     return inventory
 
 

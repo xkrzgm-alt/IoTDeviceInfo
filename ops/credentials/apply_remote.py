@@ -13,6 +13,8 @@ DROPINS = {
     'hwprogm-monitor.service': ('common', 'hwprogm'),
     'iot-backend.service': ('common', 'iotdeviceinfo'),
 }
+# Optional code-deployed worker: do not create/start a nonexistent service during migration.
+OPTIONAL_DROPINS = {'hwprogm-putin.service': ('common', 'hwprogm')}
 HEALTH = {
     'hwprogm.service': 'http://127.0.0.1:8000/login',
     'iot-backend.service': 'http://127.0.0.1:8080/health',
@@ -61,6 +63,9 @@ def main():
     backup.mkdir(mode=0o700, parents=True)
     originals = {}
     changed = set()
+    dropins = dict(DROPINS)
+    dropins.update({unit: deps for unit, deps in OPTIONAL_DROPINS.items()
+                    if (Path('/etc/systemd/system') / unit).is_file()})
     try:
         for group, text in rendered.items():
             path = ROOT / (group + '.env')
@@ -71,7 +76,7 @@ def main():
                     (backup / path.name).chmod(0o600)
                 atomic(path, text)
                 changed.add(group)
-        for unit, dependencies in DROPINS.items():
+        for unit, dependencies in dropins.items():
             path = Path('/etc/systemd/system') / (unit + '.d') / '50-vendera-credentials.conf'
             text = '[Service]\n' + ''.join(f'EnvironmentFile={ROOT / (group + ".env")}\n' for group in dependencies)
             originals[path] = path.read_bytes() if path.exists() else None
@@ -79,7 +84,7 @@ def main():
                 atomic(path, text)
                 changed.update(dependencies)
         run('systemctl', 'daemon-reload')
-        units = [unit for unit, dependencies in DROPINS.items() if changed.intersection(dependencies)]
+        units = [unit for unit, dependencies in dropins.items() if changed.intersection(dependencies)]
         for unit in units:
             if unit == 'hwprogm-monitor.service':
                 continue  # Next timer run picks up the new environment.
@@ -97,7 +102,7 @@ def main():
             else:
                 atomic(path, content.decode('utf-8'))
         run('systemctl', 'daemon-reload')
-        for unit in ('iot-backend.service', 'hwprogm.service'):
+        for unit in ('iot-backend.service', 'hwprogm.service', *[u for u in OPTIONAL_DROPINS if u in dropins]):
             try:
                 run('systemctl', 'restart', unit)
             except subprocess.CalledProcessError:
