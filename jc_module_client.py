@@ -1,10 +1,12 @@
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Tuple
 
 import requests
 
 from config import DEVICE_INFO_LOGIN_URL, DEVICE_INFO_USER, DEVICE_INFO_PWD, JC_MODULE_LOG_URL
+from device_info import decode_network_info
 from temperature_client import DashTemperatureClient
 
 
@@ -39,6 +41,58 @@ def _is_recent_telemetry(value: Any, now: datetime | None = None) -> bool:
             current = current.replace(tzinfo=None)
     age = current - reported_at
     return timedelta(0) <= age <= _TELEMETRY_ONLINE_WINDOW
+
+
+def _reported(value: Any) -> str | None:
+    if type(value) not in (str, int, float):
+        return None
+    text = str(value).strip()
+    return None if text.lower() in ("", "-", "unknown", "not found", "not reported", "null", "none") else text
+
+
+def _board_modem_info(router_sn: str, detail: dict) -> tuple[dict, dict] | None:
+    """Read 主控上报信息 using the same networkInfo paths as the IoT portal."""
+    network = decode_network_info(detail.get("networkInfo"))
+    operator_info = network.get("currentOperatorInfo")
+    operator_info = operator_info if isinstance(operator_info, dict) else {}
+    parsed = operator_info.get("parsed")
+    parsed = parsed if isinstance(parsed, dict) else {}
+    raw = operator_info.get("raw")
+
+    def raw_field(name: str) -> str | None:
+        match = re.search(rf"\[{name}\]\s*[:：]\s*([^|]+)", raw) if isinstance(raw, str) else None
+        return _reported(match[1]) if match else None
+
+    carrier = raw_field("name") or _reported(parsed.get("name")) or _reported(parsed.get("operator"))
+    band = raw_field("bandMode") or _reported(parsed.get("bandMode"))
+    signal = network.get("signal")
+    dbm = _reported(signal.get("dbm")) if isinstance(signal, dict) else None
+    # Identifiers must be strings; converting floats/numbers can corrupt ICCIDs.
+    imei, iccid = (_reported(detail[key]) if isinstance(detail.get(key), str) else None
+                   for key in ("imei", "iccid"))
+    if not any((carrier, band, dbm, imei, iccid)):
+        return None
+
+    report_time = _reported(detail.get("extendReportTime")) or "-"
+    router = {
+        "Router SN": router_sn,
+        "Online Status": "[Unknown]",  # a report is a snapshot, not live modem status
+        "Status Source": "IoT control-board report",
+        "Device Model": "4G Module (Built-in)",
+        "IMEI": imei or "Not Found",
+        "ICCID": iccid or "Not Found",
+        "Firmware Version": "-",
+        "Last Active Time": report_time,
+        "Network Type": _reported(detail.get("networkTypeName")) or _reported(operator_info.get("networkClass")),
+        "SIM Carrier": carrier,
+        "Module Serial No": router_sn,
+    }
+    signal_info = {"Latest Signal Time": report_time} if band or dbm else {}
+    if band:
+        signal_info["4G Band"] = band
+    if dbm:
+        signal_info["Signal Strength (dBm)"] = dbm
+    return router, signal_info
 
 
 class JCModuleClient:
@@ -131,15 +185,14 @@ class JCModuleClient:
                 inner = data["data"]
                 # Response may have a 'list' or 'records' array — take the first entry
                 records = inner.get("list") or inner.get("records") or []
-                if records:
-                    return records[0]
-                # Or the data itself might be a single record dict
-                if isinstance(inner, dict) and not records:
-                    return inner
-            logging.warning(f"JC module — network status query returned no data for {machine_code}")
+                candidates = records or ([inner] if "list" not in inner and "records" not in inner else [])
+                for candidate in candidates:
+                    if isinstance(candidate, dict) and candidate.get("machineCode") in (None, "", machine_code):
+                        return candidate
+            logging.warning("JC module — no matching network status record")
             return {}
         except Exception as e:
-            logging.error(f"JC module — network status query failed: {e}")
+            logging.error("JC module — network status query failed (%s)", type(e).__name__)
             return {}
 
     def _telemetry_fallback(self, machine_code: str) -> Dict[str, Any]:
@@ -167,7 +220,7 @@ class JCModuleClient:
     # ------------------------------------------------------------------
 
     def get_4g_module_info(
-        self, router_sn: str, machine_code: str
+        self, router_sn: str, machine_code: str, run_detail: dict | None = None
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Return (router_info, signal_info) for a JC-prefix 4G module.
 
@@ -175,10 +228,14 @@ class JCModuleClient:
             router_sn: The JC-prefixed router serial number from SmartCabinet.
             machine_code: The vendera.ai machine code (device_id).
         """
-        record = self._query_network_status(machine_code)
+        if machine_code and run_detail and run_detail.get("machineCode") in (None, "", machine_code):
+            board = _board_modem_info(router_sn, run_detail)
+            if board:
+                return board
+        record = self._query_network_status(machine_code) if machine_code else {}
 
         if not record:
-            telemetry = self._telemetry_fallback(machine_code)
+            telemetry = self._telemetry_fallback(machine_code) if machine_code else {"online": False, "updated_at": None}
             return {
                 "Router SN": router_sn,
                 "Online Status": (

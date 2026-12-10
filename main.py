@@ -5,25 +5,23 @@ import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
 from tkinter import scrolledtext, messagebox
 
-from device_info import DeviceInfoFetcher, translate_status
+from device_info import DeviceInfoFetcher
 from router_code import RouterCodeFetcher
 from inhand_client import InHandApiClient
 from hongdian_client import HongdianApiClient
 from jc_module_client import JCModuleClient
 from hologram_client import HologramApiClient
 from pos_client import POSClient
+import config
+from temperature_client import get_device_temperature
 
 
 # ---------------------------------------------------------------------------
 # Data fetching layer
 # ---------------------------------------------------------------------------
 
-def _fetch_device_info(target_device_id: str) -> dict:
-    fetcher = DeviceInfoFetcher()
-    token = fetcher.get_auth_token()
-    if token:
-        return fetcher.get_device_info(target_device_id, token)
-    return {}
+def _fetch_device_info(target_device_id: str) -> tuple[dict, dict]:
+    return DeviceInfoFetcher().get_device_snapshot(target_device_id)
 
 
 def _fetch_router_record(target: str, reverse: bool = False) -> dict | None:
@@ -40,11 +38,11 @@ def _fetch_router_sn(target: str, reverse: bool = False) -> str | None:
     return record.get("machineId") if reverse else record.get("code")
 
 
-def _fetch_router_and_signal(router_sn: str, device_id: str = "") -> tuple[dict, dict]:
+def _fetch_router_and_signal(router_sn: str, device_id: str = "", run_detail: dict | None = None) -> tuple[dict, dict]:
     if router_sn.upper().startswith("RF"):
         return _fetch_inhand(router_sn)
     elif router_sn.upper().startswith("JC"):
-        return _fetch_jc_module(router_sn, device_id)
+        return _fetch_jc_module(router_sn, device_id, run_detail)
     else:
         return _fetch_hongdian(router_sn)
 
@@ -74,9 +72,9 @@ def _fetch_hongdian(router_sn: str) -> tuple[dict, dict]:
     return router_info, signal_info
 
 
-def _fetch_jc_module(router_sn: str, machine_code: str) -> tuple[dict, dict]:
+def _fetch_jc_module(router_sn: str, machine_code: str, run_detail: dict | None = None) -> tuple[dict, dict]:
     client = JCModuleClient()
-    router_info, signal_info = client.get_4g_module_info(router_sn, machine_code)
+    router_info, signal_info = client.get_4g_module_info(router_sn, machine_code, run_detail)
     return router_info, signal_info
 
 
@@ -128,6 +126,8 @@ def collect_device_data(device_id: str, router_sn: str, iccid: str = None) -> di
         return {"error": "Please enter a device ID, router SN, or SIM ICCID!"}
 
     device_info = {}
+    run_detail = {}
+    temperature_info = None
     pos_info = {}
     router_info, signal_info = {}, {}
     router_metadata = {}
@@ -157,7 +157,7 @@ def collect_device_data(device_id: str, router_sn: str, iccid: str = None) -> di
             futures["router-record"] = _QUERY_EXECUTOR.submit(
                 _timed_call, "router-association", _fetch_router_record, device_id
             )
-        device_info = futures["device"].result()
+        device_info, run_detail = futures["device"].result()
         if not router_sn:
             router_record = futures["router-record"].result()
             if router_record:
@@ -172,7 +172,7 @@ def collect_device_data(device_id: str, router_sn: str, iccid: str = None) -> di
         else:
             device_id = ""
         if device_id:
-            device_info = _timed_call("device-info", _fetch_device_info, device_id)
+            device_info, run_detail = _timed_call("device-info", _fetch_device_info, device_id)
 
     if router_sn and not router_metadata:
         router_metadata = _timed_call(
@@ -186,10 +186,24 @@ def collect_device_data(device_id: str, router_sn: str, iccid: str = None) -> di
             futures["pos"] = _QUERY_EXECUTOR.submit(
                 _timed_call, "pos", _fetch_pos_info, device_id
             )
-        if router_sn:
-            futures["router"] = _QUERY_EXECUTOR.submit(
-                _timed_call, "router-signal", _fetch_router_and_signal, router_sn, device_id
+        if device_id and config.IOT_RUN_TELEMETRY_ENABLED:
+            futures["temperature"] = _QUERY_EXECUTOR.submit(
+                _timed_call, "temperature", get_device_temperature, device_id, run_detail
             )
+        if router_sn:
+            matched_device = (
+                device_id if router_metadata.get("machineId") == device_id
+                and router_metadata.get("code") == router_sn else ""
+            )
+            futures["router"] = _QUERY_EXECUTOR.submit(
+                _timed_call, "router-signal", _fetch_router_and_signal, router_sn, matched_device,
+                run_detail if matched_device and config.IOT_RUN_TELEMETRY_ENABLED else None,
+            )
+        if "temperature" in futures:
+            try:
+                temperature_info = futures["temperature"].result()
+            except Exception as e:
+                logging.error("Temperature query failed (%s)", type(e).__name__)
         if "pos" in futures:
             try:
                 pos_info = futures["pos"].result()
@@ -222,6 +236,7 @@ def collect_device_data(device_id: str, router_sn: str, iccid: str = None) -> di
         "device_info": device_info,
         "router_info": router_info,
         "signal_info": signal_info,
+        "temperature_info": temperature_info,
         "sim_info": sim_info,
         "pos_info": pos_info,
     }
@@ -279,6 +294,24 @@ def format_results(data: dict) -> str:
                 lines.append(f"  {k}: {v}")
     else:
         lines.append("\n\U0001f310 Device info not fetched (direct query)")
+
+    temperature = data.get("temperature_info") or {}
+    current = temperature.get("current_temperature") or {}
+    if current:
+        lines.append(f"\n[Temperature Details — {temperature.get('source', 'Unknown')}]")
+        for label, key, celsius, fahrenheit in (
+            ("Current", "temperature", "celsius", "fahrenheit"),
+            ("Target", "targetTemperature", "targetCelsius", "targetFahrenheit"),
+        ):
+            readings = [f"{current[unit_key]} °{unit}" for unit_key, unit in (
+                (celsius, "C"), (fahrenheit, "F"),
+            ) if current.get(unit_key) is not None]
+            if readings:
+                lines.append(f"  {label}: {' / '.join(readings)}")
+            elif current.get(key) is not None:
+                lines.append(f"  {label}: {current[key]} (unit not reported)")
+        if current.get("updatedAt"):
+            lines.append(f"  Report Time: {current['updatedAt']}")
 
     lines.append("\n\U0001f4b3 [POS Reader Info]")
     if pos_info:

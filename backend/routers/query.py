@@ -14,14 +14,15 @@ _PARENT = Path(__file__).resolve().parent.parent
 if str(_PARENT) not in sys.path:
     sys.path.insert(0, str(_PARENT))
 
-from device_info import DeviceInfoFetcher, translate_status
+from config import IOT_RUN_TELEMETRY_ENABLED
+from device_info import DeviceInfoFetcher
 from router_code import RouterCodeFetcher
 from inhand_client import InHandApiClient
 from hongdian_client import HongdianApiClient
 from jc_module_client import JCModuleClient
 from hologram_client import HologramApiClient
 from pos_client import POSClient
-from temperature_client import DashTemperatureClient
+from temperature_client import get_device_temperature
 
 from backend.models.schemas import (
     QueryRequest,
@@ -104,6 +105,7 @@ def _normalize_signal_info(raw: dict) -> SignalInfoOut | None:
         snr=str(raw.get("SNR (dB)", "Not reported")),
         rssi=str(raw.get("RSSI (dBm)") or raw.get("RSSI (asu)", "Not reported")),
         band=str(raw.get("4G Band", "Not reported")),
+        signal_dbm=raw.get("Signal Strength (dBm)"),
     )
 
 
@@ -178,7 +180,9 @@ def _resolve_ids(
     return device_id, router_sn, record or {}
 
 
-def _fetch_router(router_sn: str, device_id: str | None = None) -> tuple[dict | None, dict | None, str]:
+def _fetch_router(
+    router_sn: str, device_id: str | None = None, run_detail: dict | None = None
+) -> tuple[dict | None, dict | None, str]:
     """Fetch router metadata + signal info. Returns (router_dict, signal_dict, platform)."""
     if router_sn.upper().startswith("RF"):
         try:
@@ -199,7 +203,7 @@ def _fetch_router(router_sn: str, device_id: str | None = None) -> tuple[dict | 
         try:
             client = JCModuleClient()
             machine_code = device_id or ""
-            router_info, signal_info = client.get_4g_module_info(router_sn, machine_code)
+            router_info, signal_info = client.get_4g_module_info(router_sn, machine_code, run_detail)
             return router_info, signal_info if signal_info else None, "jc_module"
         except Exception as e:
             logging.error(f"JC 4G module query failed: {e}")
@@ -230,11 +234,12 @@ def _fetch_sim(router_info: dict | None) -> dict | None:
         return None
 
 
-def _fetch_temperature(device_id: str) -> dict | None:
+
+def _fetch_temperature(device_id: str, run_detail: dict) -> dict | None:
     try:
-        return DashTemperatureClient().get_temperature(device_id)
+        return get_device_temperature(device_id, run_detail)
     except Exception as e:
-        logging.error(f"Dash temperature query failed: {e}")
+        logging.error("Temperature query failed (%s)", type(e).__name__)
         return None
 
 
@@ -269,36 +274,32 @@ def handle_query(req: QueryRequest) -> QueryResponse:
         "router-association", _resolve_ids, device_id, router_sn
     )
 
-    # Step 1b: Temperature and POS are independent and both require device_id.
-    temperature_info = None
-    pos_info = None
+    # POS is independent. Share one IoT snapshot with temperature and the built-in modem.
+    pos_future = temperature_future = None
+    run_detail = {}
     if device_id:
-        futures = {
-            "temperature": _QUERY_EXECUTOR.submit(
-                _timed_call, "temperature", _fetch_temperature, device_id
-            ),
-            "pos": _QUERY_EXECUTOR.submit(
-                _timed_call, "pos", _fetch_pos, device_id
-            ),
-        }
-        try:
-            raw_temperature = futures["temperature"].result()
-            temperature_info = TemperatureInfoOut(**raw_temperature) if raw_temperature else None
-        except Exception as e:
-            logging.error("Temperature query failed: %s", e)
-        try:
-            raw_pos = futures["pos"].result()
-            pos_info = _normalize_pos_info(raw_pos)
-        except Exception as e:
-            logging.error("POS query failed: %s", e)
+        pos_future = _QUERY_EXECUTOR.submit(_timed_call, "pos", _fetch_pos, device_id)
+        if IOT_RUN_TELEMETRY_ENABLED:
+            try:
+                _, run_detail = _timed_call("iot-run", DeviceInfoFetcher().get_device_snapshot, device_id)
+            except Exception as e:
+                logging.error("IoT run query failed (%s)", type(e).__name__)
+        temperature_future = _QUERY_EXECUTOR.submit(
+            _timed_call, "temperature", _fetch_temperature, device_id, run_detail
+        )
 
     # Step 2: Router metadata + signal
     router_info = None
     signal_info = None
     platform = "unknown"
     if router_sn:
+        matched_device = (
+            device_id if router_metadata.get("machineId") == device_id
+            and router_metadata.get("code") == router_sn else None
+        )
         raw_router, raw_signal, platform = _timed_call(
-            "router-signal", _fetch_router, router_sn, device_id
+            "router-signal", _fetch_router, router_sn, matched_device,
+            run_detail if matched_device else None,
         )
         if raw_router is None:
             raw_router = {}
@@ -320,6 +321,19 @@ def handle_query(req: QueryRequest) -> QueryResponse:
     if router_sn:
         raw_sim = _timed_call("hologram-sim", _fetch_sim, raw_router) if raw_router else None
         sim_info = _normalize_sim_info(raw_sim)
+
+    temperature_info = pos_info = None
+    if temperature_future:
+        try:
+            raw_temperature = temperature_future.result()
+            temperature_info = TemperatureInfoOut(**raw_temperature) if raw_temperature else None
+        except Exception as e:
+            logging.error("Temperature query failed (%s)", type(e).__name__)
+    if pos_future:
+        try:
+            pos_info = _normalize_pos_info(pos_future.result())
+        except Exception as e:
+            logging.error("POS query failed (%s)", type(e).__name__)
 
     return QueryResponse(
         device_id=device_id or None,

@@ -1,4 +1,7 @@
+import json
 import logging
+import math
+import re
 from typing import Optional, Dict, Any
 
 import requests
@@ -91,6 +94,71 @@ def _channel_report(info: Dict[str, Any]) -> Dict[str, Dict[str, str]]:
     return result
 
 
+def decode_network_info(value: Any) -> dict:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (ValueError, RecursionError):
+            return {}
+    return value if isinstance(value, dict) else {}
+
+
+def run_detail_schema(info: dict) -> dict[str, dict]:
+    """Bounded, values-free diagnostic for an authorized, identity-checked snapshot."""
+    diagnostic = {}
+
+    def inspect(parent: dict, prefix: str, keys: tuple[str, ...]) -> None:
+        for key in keys:
+            value = parent.get(key)
+            diagnostic[prefix + key] = {
+                "present": key in parent,
+                "empty": value is None or (isinstance(value, str) and value.strip() in ("", "-"))
+                or (isinstance(value, (list, dict)) and not value),
+                "type": type(value).__name__ if key in parent else None,
+            }
+
+    inspect(info, "data.", ("machineCode", "machineId", "code", "imei", "iccid", "networkTypeName",
+                            "extendReportTime", "networkInfo", "temperature", "targetTemperature",
+                            "temperatureReportTime"))
+    network = decode_network_info(info.get("networkInfo"))
+    inspect(network, "data.networkInfo.", ("signal", "currentOperatorInfo"))
+    signal = network.get("signal")
+    operator = network.get("currentOperatorInfo")
+    inspect(signal if isinstance(signal, dict) else {}, "data.networkInfo.signal.", ("dbm",))
+    operator = operator if isinstance(operator, dict) else {}
+    inspect(operator, "data.networkInfo.currentOperatorInfo.", ("networkClass", "raw", "parsed"))
+    parsed = operator.get("parsed")
+    inspect(parsed if isinstance(parsed, dict) else {}, "data.networkInfo.currentOperatorInfo.parsed.",
+            ("name", "operator", "bandMode"))
+    return diagnostic
+
+
+def iot_temperature(info: dict) -> dict | None:
+    """Normalize the 温控详情 snapshot without assuming units for bare values."""
+    current = {}
+    for field, prefix in (("temperature", ""), ("targetTemperature", "target")):
+        value = info.get(field)
+        if isinstance(value, str):
+            value = value.strip()
+        if type(value) not in (int, float, str) or (isinstance(value, float) and not math.isfinite(value)):
+            continue
+        match = re.fullmatch(r"([+-]?[0-9]+(?:\.[0-9]+)?)\s*(?:°\s*([CF])|([℃℉]))?", str(value))
+        if not match:
+            continue
+        unit = match[2] or {"℃": "C", "℉": "F"}.get(match[3])
+        if unit:
+            name = "celsius" if unit == "C" else "fahrenheit"
+            current[prefix + name.title() if prefix else name] = match[1]
+        else:
+            current[field] = value
+    if not current:
+        return None
+    report_time = info.get("temperatureReportTime")
+    if isinstance(report_time, str) and report_time.strip() not in ("", "-"):
+        current["updatedAt"] = report_time.strip()
+    return {"source": "iot", "range_hours": 0, "current_temperature": current, "records": []}
+
+
 class DeviceInfoFetcher:
     """Fetch device basic info and operating info"""
 
@@ -116,14 +184,22 @@ class DeviceInfoFetcher:
             logging.error("Device info module - Login succeeded but no Token obtained")
             return None
         except Exception as e:
-            logging.error(f"Device info module - Login failed: {str(e)}")
+            logging.error("IoT device login failed (%s)", type(e).__name__)
             return None
 
     def get_device_info(self, device_code: str, auth_token: str) -> Dict[str, Any]:
-        """Return a dict with device basic info + operating info"""
+        details, _ = self.get_device_snapshot(device_code, auth_token)
+        return details
+
+    def get_device_snapshot(self, device_code: str, auth_token: str | None = None) -> tuple[dict, dict]:
+        """Return display details and the identity-checked IoT run snapshot."""
+        empty = {"Basic Info": {}, "Operating Info": {}}
+        token = auth_token or self.get_auth_token()
+        if not token:
+            return empty, {}
         headers = {
             "Content-Type": "application/json;charset=UTF-8",
-            "Octopus-Token": auth_token,
+            "Octopus-Token": token,
             "Origin": "https://iot-usa.zanbianli.cn",
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         }
@@ -138,8 +214,15 @@ class DeviceInfoFetcher:
             response = requests.post(list_url, json=payload, headers=headers, timeout=10)
             response.raise_for_status()
             data = response.json()
-            if data.get("code") == "200" and data.get("data", {}).get("list"):
-                device_data = data["data"]["list"][0]
+            if str(data.get("code")) != "200":
+                logging.warning("IoT device lookup rejected")
+                return empty, {}
+            rows = data["data"]["list"]
+            if not isinstance(rows, list):
+                raise ValueError("Invalid IoT device list")
+            matches = [row for row in rows if isinstance(row, dict) and row.get("code") == device_code]
+            if len(matches) == 1:
+                device_data = matches[0]
                 internal_id = device_data.get("id")
                 device_base_info = {
                     "Device Code": device_data.get("code", device_code),
@@ -155,23 +238,31 @@ class DeviceInfoFetcher:
                     "Add Time": device_data.get("createTime", device_data.get("addTime", "-")),
                 }
             else:
-                logging.error(f"Device [{device_code}] not found or insufficient permissions")
-                return {"Basic Info": device_base_info, "Operating Info": {}}
+                logging.warning("IoT device lookup did not return a unique exact cabinet match")
+                return empty, {}
         except Exception as e:
-            logging.error(f"Failed to retrieve device basic info: {str(e)}")
-            return {"Basic Info": device_base_info, "Operating Info": {}}
+            logging.error("IoT device lookup failed (%s)", type(e).__name__)
+            return empty, {}
 
-        # Step 2: Query device operating info
+        # Step 2: Query operating info and both telemetry sections together.
         device_run_info = {}
-        if internal_id:
+        run = {}
+        if type(internal_id) in (int, str) and re.fullmatch(r"[0-9]+", str(internal_id)):
             detail_url = f"https://iot-usa.vendera.ai/iot/machine/run/{internal_id}"
 
             try:
                 detail_response = requests.get(detail_url, headers=headers, timeout=10)
                 detail_response.raise_for_status()
                 detail_data = detail_response.json()
-                if detail_data.get("code") == "200":
-                    info = detail_data.get("data", {})
+                if str(detail_data.get("code")) == "200":
+                    info = detail_data.get("data")
+                    if not isinstance(info, dict):
+                        raise ValueError("Invalid IoT run detail")
+                    if any(info.get(key) not in (None, "", device_code) for key in ("machineCode", "code")):
+                        raise ValueError("Conflicting IoT cabinet code")
+                    if info.get("machineId") not in (None, "") and str(info["machineId"]) not in (str(internal_id), device_code):
+                        raise ValueError("Conflicting IoT machine ID")
+                    run = info
                     device_run_info = {
                         "Operating Status": translate_status(info.get("operateStatusName", "-")),
                         "Network Status": translate_status(info.get("networkStatusName", "-")),
@@ -180,7 +271,9 @@ class DeviceInfoFetcher:
                         "Device Temperature": info.get("deviceTemperature", "-"),
                         "Channels": _channel_report(info),
                     }
+                else:
+                    logging.warning("IoT run detail request rejected")
             except Exception as e:
-                logging.error(f"Failed to retrieve device operating info: {str(e)}")
+                logging.error("IoT run detail failed (%s)", type(e).__name__)
 
-        return {"Basic Info": device_base_info, "Operating Info": device_run_info}
+        return {"Basic Info": device_base_info, "Operating Info": device_run_info}, run

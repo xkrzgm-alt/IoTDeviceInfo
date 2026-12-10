@@ -4,6 +4,16 @@ from typing import Any, Optional
 import requests
 
 from config import DASH_API_BASE_URL, DASH_USER, DASH_PWD
+from device_info import iot_temperature
+
+
+def get_device_temperature(device_id: str, run_detail: dict) -> Optional[dict[str, Any]]:
+    """Prefer the IoT snapshot; Dash remains a separate fallback source."""
+    snapshot = iot_temperature(run_detail)
+    if snapshot:
+        return snapshot
+    legacy = DashTemperatureClient().get_temperature(device_id)
+    return {**legacy, "source": "dash"} if legacy else None
 
 
 class DashTemperatureClient:

@@ -28,6 +28,7 @@ class RouterInfoOut(BaseModel):
 
 class TemperatureInfoOut(BaseModel):
     range_hours: int
+    source: Optional[str] = None
     binding: Optional[dict[str, Any]] = None
     policy: Optional[dict[str, Any]] = None
     current_temperature: Optional[dict[str, Any]] = None
@@ -41,6 +42,7 @@ class SignalInfoOut(BaseModel):
     snr: str
     rssi: str
     band: str
+    signal_dbm: Optional[str] = None
 
 
 class SimInfoOut(BaseModel):

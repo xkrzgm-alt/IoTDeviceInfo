@@ -22,6 +22,8 @@ FILES=(
   "config.py"
   "hongdian_client.py"
   "jc_module_client.py"
+  "device_info.py"
+  "temperature_client.py"
   "hologram_reporting.py"
   "backend/main.py"
   "backend/routers/sim_usage.py"
@@ -66,7 +68,7 @@ for file in "${FILES[@]}"; do
 done
 
 echo "Creating remote backup: $backup"
-ssh "$SSH_TARGET" "cd '$REMOTE_DIR' && tar czf '$backup' backend config.py router_code.py hongdian_client.py jc_module_client.py \$(test ! -f hologram_reporting.py || echo hologram_reporting.py)"
+ssh "$SSH_TARGET" "cd '$REMOTE_DIR' && tar czf '$backup' backend config.py router_code.py hongdian_client.py jc_module_client.py device_info.py temperature_client.py \$(test ! -f hologram_reporting.py || echo hologram_reporting.py)"
 
 rollback() {
   echo "Restoring backend backup after deployment failure: $backup" >&2

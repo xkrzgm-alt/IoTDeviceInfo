@@ -36,6 +36,8 @@ def _require(key: str) -> str:
 DEVICE_INFO_LOGIN_URL = os.environ.get("DEVICE_INFO_LOGIN_URL", "https://iot-usa.vendera.ai/iot/user/login")
 DEVICE_INFO_USER = _require("DEVICE_INFO_USER")
 DEVICE_INFO_PWD = _require("DEVICE_INFO_PWD")
+# Enable after validating the authenticated run-detail response for the cabinet.
+IOT_RUN_TELEMETRY_ENABLED = os.environ.get("IOT_RUN_TELEMETRY_ENABLED", "0") == "1"
 
 # --- SmartCabinet / Router Code config (Bearer Token login) ---
 # Loaded from ../.env.vendera (shared); override in project .env if needed
