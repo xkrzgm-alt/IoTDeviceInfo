@@ -1,4 +1,4 @@
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field
 
 
@@ -26,6 +26,21 @@ class RouterInfoOut(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)  # dash/app-boss router association metadata
 
 
+class TemperatureControllerStatusOut(BaseModel):
+    reported_at: Optional[str] = None
+    preheat_cooldown: Optional[Literal["inactive", "active"]] = None
+    communication: Optional[Literal["normal", "abnormal"]] = None
+    compressor: Optional[Literal["off", "on"]] = None
+    fan: Optional[Literal["off", "on"]] = None
+    defrost_relay: Optional[Literal["off", "on"]] = None
+    power: Optional[Literal["off", "on"]] = None
+    cabinet_probe_fault: Optional[Literal["normal", "fault"]] = None
+    defrost_probe_fault: Optional[Literal["normal", "fault"]] = None
+    cabinet_low_temperature_alarm: Optional[Literal["normal", "alarm"]] = None
+    cabinet_high_temperature_alarm: Optional[Literal["normal", "alarm"]] = None
+    ambient_temperature_humidity_probe_alarm: Optional[Literal["normal", "alarm"]] = None
+
+
 class TemperatureInfoOut(BaseModel):
     range_hours: int
     source: Optional[str] = None
@@ -33,6 +48,11 @@ class TemperatureInfoOut(BaseModel):
     policy: Optional[dict[str, Any]] = None
     current_temperature: Optional[dict[str, Any]] = None
     records: list[dict[str, Any]] = Field(default_factory=list)
+    controller_status: Optional[TemperatureControllerStatusOut] = Field(
+        default=None,
+        description="IoT controller states only. reported_at refers to the IoT report, "
+        "even when source is dash for the temperature readings.",
+    )
 
 
 class SignalInfoOut(BaseModel):

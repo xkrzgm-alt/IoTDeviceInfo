@@ -4,16 +4,22 @@ from typing import Any, Optional
 import requests
 
 from config import DASH_API_BASE_URL, DASH_USER, DASH_PWD
-from device_info import iot_temperature
+from device_info import iot_temperature, iot_temperature_controller_status
 
 
 def get_device_temperature(device_id: str, run_detail: dict) -> Optional[dict[str, Any]]:
-    """Prefer the IoT snapshot; Dash remains a separate fallback source."""
+    """Prefer IoT readings; retain independently reported IoT controller states."""
     snapshot = iot_temperature(run_detail)
-    if snapshot:
-        return snapshot
-    legacy = DashTemperatureClient().get_temperature(device_id)
-    return {**legacy, "source": "dash"} if legacy else None
+    controller_status = iot_temperature_controller_status(run_detail)
+    if snapshot is None:
+        legacy = DashTemperatureClient().get_temperature(device_id)
+        if legacy:
+            snapshot = {**legacy, "source": "dash"}
+        elif controller_status:
+            snapshot = {"source": "iot", "range_hours": 0, "records": []}
+    if snapshot is not None and controller_status:
+        snapshot["controller_status"] = controller_status
+    return snapshot
 
 
 class DashTemperatureClient:
@@ -38,9 +44,9 @@ class DashTemperatureClient:
             self.token = (body.get("data") or {}).get("token")
             if self.token:
                 return self.token
-            logging.error("Dash temperature login returned no token: %s", body.get("message"))
+            logging.error("Dash temperature login returned no token")
         except Exception as exc:
-            logging.error("Dash temperature login failed: %s", exc)
+            logging.error("Dash temperature login failed (%s)", type(exc).__name__)
         return None
 
     def get_temperature(self, device_id: str, range_hours: int = 24) -> Optional[dict[str, Any]]:
@@ -61,11 +67,7 @@ class DashTemperatureClient:
             response.raise_for_status()
             body = response.json()
             if body.get("code") != 200 or not isinstance(body.get("data"), dict):
-                logging.warning(
-                    "Dash temperature query failed for device [%s]: %s",
-                    device_id,
-                    body.get("message", "Unknown error"),
-                )
+                logging.warning("Dash temperature query rejected or malformed")
                 return None
 
             data = body["data"]
@@ -77,5 +79,5 @@ class DashTemperatureClient:
                 "records": data.get("records") or [],
             }
         except Exception as exc:
-            logging.error("Dash temperature query failed for device [%s]: %s", device_id, exc)
+            logging.error("Dash temperature query failed (%s)", type(exc).__name__)
             return None

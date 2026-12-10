@@ -103,6 +103,21 @@ def decode_network_info(value: Any) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+# The portal interprets these integer flags strictly: 0 and 1 are valid states.
+_TEMPERATURE_CONTROLLER_FLAGS = (
+    ("isWarmup", "preheat_cooldown", "inactive", "active"),
+    ("compressorState", "compressor", "off", "on"),
+    ("fanState", "fan", "off", "on"),
+    ("defrostRelayState", "defrost_relay", "off", "on"),
+    ("powerState", "power", "off", "on"),
+    ("cabinetProbeFault", "cabinet_probe_fault", "normal", "fault"),
+    ("defrostProbeFault", "defrost_probe_fault", "normal", "fault"),
+    ("lowTemperatureAlarm", "cabinet_low_temperature_alarm", "normal", "alarm"),
+    ("highTemperatureAlarm", "cabinet_high_temperature_alarm", "normal", "alarm"),
+    ("environmentProbeAlarm", "ambient_temperature_humidity_probe_alarm", "normal", "alarm"),
+)
+
+
 def run_detail_schema(info: dict) -> dict[str, dict]:
     """Bounded, values-free diagnostic for an authorized, identity-checked snapshot."""
     diagnostic = {}
@@ -119,7 +134,9 @@ def run_detail_schema(info: dict) -> dict[str, dict]:
 
     inspect(info, "data.", ("machineCode", "machineId", "code", "imei", "iccid", "networkTypeName",
                             "extendReportTime", "networkInfo", "temperature", "targetTemperature",
-                            "temperatureReportTime"))
+                            "temperatureReportTime", "temperatureCommunicationStatus",
+                            "temperatureCommunicationStatusName",
+                            *(key for key, *_ in _TEMPERATURE_CONTROLLER_FLAGS)))
     network = decode_network_info(info.get("networkInfo"))
     inspect(network, "data.networkInfo.", ("signal", "currentOperatorInfo"))
     signal = network.get("signal")
@@ -131,6 +148,36 @@ def run_detail_schema(info: dict) -> dict[str, dict]:
     inspect(parsed if isinstance(parsed, dict) else {}, "data.networkInfo.currentOperatorInfo.parsed.",
             ("name", "operator", "bandMode"))
     return diagnostic
+
+
+def _temperature_report_time(info: dict) -> str | None:
+    value = info.get("temperatureReportTime")
+    if isinstance(value, str) and value.strip() not in ("", "-"):
+        return value.strip()
+    return None
+
+
+def iot_temperature_controller_status(info: dict) -> dict[str, str] | None:
+    """Normalize verified controller fields from the same checked IoT snapshot."""
+    states = {}
+    for provider_key, api_key, zero, one in _TEMPERATURE_CONTROLLER_FLAGS:
+        value = info.get(provider_key)
+        if type(value) is int and value in (0, 1):
+            states[api_key] = (zero, one)[value]
+
+    # The portal displays the name. The numeric communication enum has not
+    # been verified for all states, so do not infer a state from it alone.
+    label = info.get("temperatureCommunicationStatusName")
+    if isinstance(label, str):
+        status = {"正常": "normal", "异常": "abnormal", "normal": "normal", "abnormal": "abnormal"}
+        if communication := status.get(label.strip().casefold()):
+            states["communication"] = communication
+
+    if not states:
+        return None
+    if report_time := _temperature_report_time(info):
+        states["reported_at"] = report_time
+    return states
 
 
 def iot_temperature(info: dict) -> dict | None:
@@ -153,9 +200,8 @@ def iot_temperature(info: dict) -> dict | None:
             current[field] = value
     if not current:
         return None
-    report_time = info.get("temperatureReportTime")
-    if isinstance(report_time, str) and report_time.strip() not in ("", "-"):
-        current["updatedAt"] = report_time.strip()
+    if report_time := _temperature_report_time(info):
+        current["updatedAt"] = report_time
     return {"source": "iot", "range_hours": 0, "current_temperature": current, "records": []}
 
 
