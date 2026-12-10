@@ -103,6 +103,37 @@ def decode_network_info(value: Any) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def run_identity_matches(info: dict, device_code: str, internal_id: int | str) -> bool:
+    return (all(info.get(key) in (None, "", device_code) for key in ("machineCode", "code"))
+            and (info.get("machineId") in (None, "")
+                 or str(info["machineId"]) in (str(internal_id), device_code)))
+
+
+def iot_control_board_info(info: dict) -> dict[str, str]:
+    """Read only fields used by the portal's 主控上报信息 section."""
+    result = {}
+    model = info.get("mainBoardModel")
+    if isinstance(model, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._/()+-]{0,79}", model.strip()):
+        result["controller_model"] = model.strip()
+    mode = decode_network_info(info.get("networkInfo")).get("mode")
+    if isinstance(mode, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}", mode.strip()):
+        result["network_mode"] = mode.strip().lower()
+
+    # Portal setType: 1 = success, 2 = danger; 0 is not a fault.
+    value = info.get("captureCameraStatus")
+    enum = {"1": "normal", "2": "abnormal"}.get(str(value)) if type(value) in (str, int) else None
+    label = info.get("captureCameraStatusName")
+    if isinstance(label, str) and label.strip() not in ("", "-"):
+        named = {"正常": "normal", "异常": "abnormal", "故障": "abnormal", "normal": "normal",
+                 "abnormal": "abnormal", "fault": "abnormal"}.get(label.strip().casefold())
+        camera = named if value in (None, "") or enum == named else None
+    else:
+        camera = enum if label is None or isinstance(label, str) else None
+    if camera is not None:
+        result["snapshot_camera_485_status"] = camera
+    return result
+
+
 # The portal interprets these integer flags strictly: 0 and 1 are valid states.
 _TEMPERATURE_CONTROLLER_FLAGS = (
     ("isWarmup", "preheat_cooldown", "inactive", "active"),
@@ -133,20 +164,22 @@ def run_detail_schema(info: dict) -> dict[str, dict]:
             }
 
     inspect(info, "data.", ("machineCode", "machineId", "code", "imei", "iccid", "networkTypeName",
-                            "extendReportTime", "networkInfo", "temperature", "targetTemperature",
+                            "extendReportTime", "networkInfo", "mainBoardModel", "captureCameraStatus",
+                            "captureCameraStatusName", "temperature", "targetTemperature",
                             "temperatureReportTime", "temperatureCommunicationStatus",
                             "temperatureCommunicationStatusName",
                             *(key for key, *_ in _TEMPERATURE_CONTROLLER_FLAGS)))
     network = decode_network_info(info.get("networkInfo"))
-    inspect(network, "data.networkInfo.", ("signal", "currentOperatorInfo"))
+    inspect(network, "data.networkInfo.", ("mode", "signal", "currentOperatorInfo"))
     signal = network.get("signal")
     operator = network.get("currentOperatorInfo")
-    inspect(signal if isinstance(signal, dict) else {}, "data.networkInfo.signal.", ("dbm",))
+    inspect(signal if isinstance(signal, dict) else {}, "data.networkInfo.signal.",
+            ("dbm", "rsrp", "rsrq", "rssi", "rssnr"))
     operator = operator if isinstance(operator, dict) else {}
     inspect(operator, "data.networkInfo.currentOperatorInfo.", ("networkClass", "raw", "parsed"))
     parsed = operator.get("parsed")
     inspect(parsed if isinstance(parsed, dict) else {}, "data.networkInfo.currentOperatorInfo.parsed.",
-            ("name", "operator", "bandMode"))
+            ("name", "operator", "band", "bandMode"))
     return diagnostic
 
 
@@ -304,10 +337,8 @@ class DeviceInfoFetcher:
                     info = detail_data.get("data")
                     if not isinstance(info, dict):
                         raise ValueError("Invalid IoT run detail")
-                    if any(info.get(key) not in (None, "", device_code) for key in ("machineCode", "code")):
-                        raise ValueError("Conflicting IoT cabinet code")
-                    if info.get("machineId") not in (None, "") and str(info["machineId"]) not in (str(internal_id), device_code):
-                        raise ValueError("Conflicting IoT machine ID")
+                    if not run_identity_matches(info, device_code, internal_id):
+                        raise ValueError("Conflicting IoT device identity")
                     run = info
                     device_run_info = {
                         "Operating Status": translate_status(info.get("operateStatusName", "-")),

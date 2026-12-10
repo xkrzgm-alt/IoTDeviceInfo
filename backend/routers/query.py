@@ -15,7 +15,9 @@ if str(_PARENT) not in sys.path:
     sys.path.insert(0, str(_PARENT))
 
 from config import IOT_RUN_TELEMETRY_ENABLED
-from device_info import DeviceInfoFetcher
+from device_info import (
+    DeviceInfoFetcher, iot_control_board_info, iot_temperature_controller_status, run_identity_matches,
+)
 from router_code import RouterCodeFetcher
 from inhand_client import InHandApiClient
 from hongdian_client import HongdianApiClient
@@ -32,6 +34,8 @@ from backend.models.schemas import (
     TemperatureInfoOut,
     SimInfoOut,
     PosInfoOut,
+    ControlBoardInfoOut,
+    HardwareRunRequest,
 )
 
 router = APIRouter()
@@ -57,6 +61,50 @@ def authorize_query(octopus_token: str | None = Header(default=None),
     except (requests.RequestException, ValueError):
         raise HTTPException(status_code=503, detail="Authentication service unavailable") from None
     raise HTTPException(status_code=401, detail="Invalid or expired token")
+
+
+def authorize_hardware_run(x_service_token: str | None = Header(default=None)) -> None:
+    secret = os.environ.get("BACKEND_SERVICE_TOKEN", "")
+    if not secret or not x_service_token or not hmac.compare_digest(x_service_token.encode(), secret.encode()):
+        raise HTTPException(status_code=401, detail="Service authentication required")
+
+
+@router.post("/api/hardware-run", dependencies=[Depends(authorize_hardware_run)])
+def hardware_run(req: HardwareRunRequest, octopus_token: str | None = Header(default=None)) -> dict:
+    """One run read using the authorized collector's existing IoT session."""
+    if not octopus_token:
+        raise HTTPException(status_code=400, detail="IoT session required")
+    try:
+        response = requests.get(
+            f"https://iot-usa.vendera.ai/iot/machine/run/{req.internal_id}",
+            headers={"Octopus-Token": octopus_token, "Origin": "https://iot-usa.zanbianli.cn"},
+            timeout=(5, 30), allow_redirects=False,
+        )
+        if response.status_code == 429:
+            retry = response.headers.get("Retry-After", "")
+            raise HTTPException(status_code=429, detail="IoT rate limited",
+                                headers={"Retry-After": retry} if retry else None)
+        if response.status_code != 200:
+            raise ValueError("IoT run failed")
+        body = response.json()
+        info = body.get("data") if isinstance(body, dict) and str(body.get("code")) == "200" else None
+        if not isinstance(info, dict) or not run_identity_matches(info, req.device_id, req.internal_id):
+            raise ValueError("Unverified IoT run")
+    except (requests.RequestException, ValueError):
+        raise HTTPException(status_code=502, detail="IoT run unavailable") from None
+
+    data = {key: info[key] for key in ("networkStatus", "powerStatus") if type(info.get(key)) is int}
+    if isinstance(name := info.get("networkStatusName"), str) and len(name) <= 32:
+        data["networkStatusName"] = name
+    for key in ("doorStatus", "powerStatus", "cameraStatus", "lockStatus"):
+        if isinstance(channels := info.get(key), dict):
+            data[key] = {channel: state if type(state) is int else None for channel, state in channels.items()}
+    controller = iot_temperature_controller_status(info) or {}
+    data.update(
+        snapshot_camera_485_status=iot_control_board_info(info).get("snapshot_camera_485_status"),
+        controller_status={key: controller[key] for key in ("communication", "cabinet_probe_fault") if key in controller},
+    )
+    return {"device_id": req.device_id, "internal_id": req.internal_id, "data": data}
 
 
 def _timed_call(stage: str, func, *args, **kwargs):
@@ -335,7 +383,9 @@ def handle_query(req: QueryRequest) -> QueryResponse:
         except Exception as e:
             logging.error("POS query failed (%s)", type(e).__name__)
 
+    board = iot_control_board_info(run_detail)
     return QueryResponse(
+        control_board_info=ControlBoardInfoOut(**board) if board else None,
         device_id=device_id or None,
         router_sn=router_sn or None,
         router_info=router_info,

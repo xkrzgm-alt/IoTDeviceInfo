@@ -98,7 +98,19 @@ class PosInfoOut(BaseModel):
     created: str
 
 
+class ControlBoardInfoOut(BaseModel):
+    controller_model: Optional[str] = None
+    network_mode: Optional[str] = None
+    snapshot_camera_485_status: Optional[Literal["normal", "abnormal"]] = None
+
+
+class HardwareRunRequest(BaseModel):
+    device_id: str = Field(pattern=r"^HB[A-Za-z0-9_-]+$", max_length=100)
+    internal_id: str = Field(pattern=r"^[0-9]+$", max_length=20)
+
+
 class QueryResponse(BaseModel):
+    control_board_info: Optional[ControlBoardInfoOut] = None
     device_id: Optional[str] = None
     router_sn: Optional[str] = None
     router_info: Optional[RouterInfoOut] = None
