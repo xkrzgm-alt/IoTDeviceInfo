@@ -100,8 +100,11 @@ def hardware_run(req: HardwareRunRequest, octopus_token: str | None = Header(def
         if isinstance(channels := info.get(key), dict):
             data[key] = {channel: state if type(state) is int else None for channel, state in channels.items()}
     controller = iot_temperature_controller_status(info) or {}
+    board = iot_control_board_info(info)
+    if model := board.get("controller_model"):
+        data["controller_model"] = model
     data.update(
-        snapshot_camera_485_status=iot_control_board_info(info).get("snapshot_camera_485_status"),
+        snapshot_camera_485_status=board.get("snapshot_camera_485_status"),
         controller_status={key: controller[key] for key in ("communication", "cabinet_probe_fault") if key in controller},
     )
     return {"device_id": req.device_id, "internal_id": req.internal_id, "data": data}

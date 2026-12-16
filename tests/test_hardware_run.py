@@ -42,7 +42,7 @@ def test_service_only_single_read_identity_and_rate_limit(monkeypatch):
     run = {'machineCode': 'HBTEST', 'machineId': 42, 'networkStatus': 1,
            'cameraStatus': {'R1': 2}, 'powerStatus': 1, 'captureCameraStatus': 2,
            'temperatureCommunicationStatusName': '异常', 'cabinetProbeFault': 1,
-           'networkInfo': {'ip': 'not-returned'}, 'imei': 'not-returned'}
+           'mainBoardModel': ' DEMO-B1 ', 'networkInfo': {'ip': 'not-returned'}, 'imei': 'not-returned'}
     response = Mock(status_code=200, json=Mock(return_value={'code': '200', 'data': run}))
     get = Mock(return_value=response)
     monkeypatch.setattr(query.requests, 'get', get)
@@ -53,7 +53,7 @@ def test_service_only_single_read_identity_and_rate_limit(monkeypatch):
     result = http.post('/api/hardware-run', json=body, headers=auth)
     assert result.status_code == 200
     assert result.json() == {**body, 'data': {'networkStatus': 1, 'powerStatus': 1,
-        'cameraStatus': {'R1': 2}, 'snapshot_camera_485_status': 'abnormal',
+        'cameraStatus': {'R1': 2}, 'snapshot_camera_485_status': 'abnormal', 'controller_model': 'DEMO-B1',
         'controller_status': {'communication': 'abnormal', 'cabinet_probe_fault': 'fault'}}}
     get.assert_called_once()
     assert get.call_args.args[0].endswith('/run/42')
